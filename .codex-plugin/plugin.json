@@ -1,6 +1,6 @@
 {
   "name": "deck",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Delegate work from Codex to Claude Code, opencode, Antigravity (agy), Copilot and any ACP agent, and watch them in deck-view.",
   "author": { "name": "lunagoat", "url": "https://github.com/lunagoat" },
   "homepage": "https://github.com/lunagoat/deck-mod",

@@ -1,6 +1,6 @@
 {
   "name": "deck",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Delegate work from Claude Code to Codex, opencode, Antigravity and Copilot, with a live pane (also a plugin for Codex and agy)",
   "types": "./types/index.d.ts",
   "icon": "./.claude-plugin/icon.png"

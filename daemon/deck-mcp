@@ -88,7 +88,7 @@ def inert():
             continue
         if method == "initialize":
             result = {"protocolVersion": (m.get("params") or {}).get("protocolVersion", "2024-11-05"),
-                      "capabilities": {"tools": {}}, "serverInfo": {"name": "deck", "version": "0.3.0"}}
+                      "capabilities": {"tools": {}}, "serverInfo": {"name": "deck", "version": "0.3.1"}}
         elif method == "tools/list":
             result = {"tools": []}
         else:
@@ -472,7 +472,7 @@ class Server:
                 self.elicit = "elicitation" in self.client_caps
                 self.send({"id": mid, "result": {
                     "protocolVersion": p.get("protocolVersion", "2024-11-05"), "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "deck", "version": "0.3.0"}}})
+                    "serverInfo": {"name": "deck", "version": "0.3.1"}}})
             elif method in ("notifications/initialized", "notifications/roots/list_changed"):
                 if "roots" in self.client_caps:
                     asyncio.create_task(self.load_roots())
