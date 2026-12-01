@@ -18,6 +18,23 @@ import subprocess
 from pathlib import Path
 
 SHIMS = Path(__file__).resolve().parent.parent / "bin" / "shims"
+SHIM_NAMES = ("dd", "doas", "kill", "killall", "pkill", "rm", "rmdir", "shred", "sudo", "truncate", "unlink")
+
+
+def shim_dir() -> Path:
+    """The folder of rm & co shims to put first on PATH. The repo ships them as symlinks to deck-shim, but a host may
+    copy the plugin without its symlinks (Codex does): then they are made again under deck's state folder."""
+    if all((SHIMS / n).exists() for n in SHIM_NAMES):
+        return SHIMS
+    from .paths import STATE
+    made = STATE / "shims"
+    made.mkdir(parents=True, exist_ok=True)
+    for n in SHIM_NAMES:
+        link = made / n
+        if not (link.is_symlink() and os.path.realpath(link) == os.path.realpath(SHIMS / "deck-shim")):
+            link.unlink(missing_ok=True)
+            link.symlink_to(SHIMS / "deck-shim")
+    return made
 
 # Where each agent keeps its own state: it needs to write there or it can't log in / save the session.
 STATE = {
@@ -77,5 +94,5 @@ def wrap(cmd: list[str], env: dict, cwd: str, root: str | None, agent: str,
     if agent == "goose":  # without a D-Bus secret service it would wait on the OS keyring forever
         env["GOOSE_DISABLE_KEYRING"] = "1"
     if guard:  # optional: ask before rm & co, on top of whatever the agent itself asks
-        env["PATH"] = f"{SHIMS}{os.pathsep}{env.get('PATH', '')}"
+        env["PATH"] = f"{shim_dir()}{os.pathsep}{env.get('PATH', '')}"
     return [*args, "--", *cmd], env

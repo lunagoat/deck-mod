@@ -10,16 +10,16 @@ import shlex
 import socket
 import sys
 
-HERE = os.path.dirname(os.path.realpath(__file__))
+SELF = os.path.realpath(__file__)
 name = os.path.basename(sys.argv[0])
 
 
 def real_command() -> str:
+    """The first `name` on PATH that isn't one of deck's shims (they may live in more than one folder)."""
     for d in os.environ.get("PATH", "").split(os.pathsep):
-        if d and os.path.realpath(d) != HERE:
-            p = os.path.join(d, name)
-            if os.access(p, os.X_OK) and not os.path.isdir(p):
-                return p
+        p = os.path.join(d, name) if d else ""
+        if p and os.access(p, os.X_OK) and not os.path.isdir(p) and os.path.realpath(p) != SELF:
+            return p
     sys.exit(f"{name}: real command not found")
 
 
