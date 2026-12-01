@@ -13,4 +13,5 @@ from pathlib import Path
 BASE = Path(tempfile.mkdtemp(prefix="deck-test-"))
 atexit.register(shutil.rmtree, BASE, True)
 os.environ.update(XDG_STATE_HOME=str(BASE / "state"), XDG_CONFIG_HOME=str(BASE / "config"),
-                  XDG_DATA_HOME=str(BASE / "data"))
+                  XDG_DATA_HOME=str(BASE / "data"),
+                  DECK_HEADLESS="1")  # never open a deck-view window or a desktop notification from a test

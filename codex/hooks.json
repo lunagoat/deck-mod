@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$PLUGIN_ROOT/daemon/bin/deck-stop-hook\" --host codex",
+            "timeout": 900,
+            "statusMessage": "deck: waiting for your delegates to finish"
+          }
+        ]
+      }
+    ]
+  }
+}

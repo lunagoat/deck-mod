@@ -1,0 +1,10 @@
+{
+  "name": "deck",
+  "version": "0.3.0",
+  "displayName": "deck",
+  "description": "Delegate work from agy to Claude Code, Codex, opencode, Copilot and any ACP agent, and watch them in deck-view.",
+  "author": { "name": "lunagoat", "url": "https://github.com/lunagoat" },
+  "homepage": "https://github.com/lunagoat/deck-mod",
+  "repository": "https://github.com/lunagoat/deck-mod",
+  "logo": "assets/icon.png"
+}

@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Stop hook for Codex and agy: deck's answer to Claude Code's "wake Claude when a delegate finishes".
+
+    deck-stop-hook --host codex|agy      (the hook's JSON payload on stdin, the decision on stdout)
+
+Neither host lets a plugin type into an idle session, so instead, when the agent ends its turn while delegates
+it started are still running, this keeps the turn open (up to `stop_wait` seconds, default 600) until they
+finish, then sends the agent back with a note to `poll` for the results. Delegates that finished but haven't
+been read get the same note at once. Each delegate wakes the agent at most once, and a conversation at most
+MAX_WAKES times, so two agents can't keep each other going forever.
+
+Codex continues on {"decision": "block", "reason": ...}; agy on {"decision": "continue", "reason": ...}.
+"""
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from deck.core import load_config  # noqa: E402
+from deck.live import snapshots  # noqa: E402
+from deck.paths import STATE  # noqa: E402
+
+MAX_WAKES = 10
+SETTLE = 3.0  # seconds to wait for more delegates to finish, so they're reported together
+HARD_CAP = 840  # the hook's own timeout in hooks.json is 900 s
+LIVE_STATES = ("running", "queued")
+
+
+def mine(owner: str) -> list[tuple[str, dict]]:
+    """(key, run) for every top-level delegate this conversation started, across live deck servers."""
+    out = []
+    for snap in snapshots():
+        for r in snap.get("runs", []):
+            if r.get("top") and owner and r.get("owner") == owner:
+                out.append((f"{snap['pid']}:{r['id']}", r))
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", choices=("codex", "agy"), required=True)
+    ap.add_argument("--wait", type=float, default=None, help="override stop_wait (seconds)")
+    args = ap.parse_args()
+    quiet = "{}"
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        print(quiet)
+        return
+    if os.environ.get("DECK_RUN") or os.environ.get("DECK_NESTED"):
+        print(quiet)  # a delegate's own session: its parent deck handles it
+        return
+    if args.host == "agy":
+        owner = str(payload.get("conversationId") or "")
+        if payload.get("terminationReason") not in (None, "", "NO_TOOL_CALL"):
+            print(quiet)  # you cancelled, or it failed: don't hold anything open
+            return
+    else:
+        owner = str(payload.get("session_id") or "")
+    if not owner:
+        print(quiet)
+        return
+    if not mine(owner):
+        time.sleep(1.5)  # the snapshot is rewritten about once a second: a delegate started just now may not be in it yet
+        if not mine(owner):
+            print(quiet)
+            return
+
+    state_file = STATE / "wakes" / f"{owner}.json"
+    try:
+        state = json.loads(state_file.read_text())
+    except (OSError, ValueError):
+        state = {"woken": [], "count": 0}
+    if state.get("count", 0) >= MAX_WAKES:
+        print(quiet)
+        return
+
+    wait = args.wait if args.wait is not None else float(load_config().get("stop_wait", 600))
+    deadline = time.time() + max(0.0, min(wait, HARD_CAP))
+    first_unread = None
+    settled = False
+    while True:
+        runs = mine(owner)
+        unread = [(k, r) for k, r in runs if r["status"] not in LIVE_STATES and not r.get("reported")
+                  and k not in state["woken"]]
+        running = [r for _, r in runs if r["status"] in LIVE_STATES]
+        now = time.time()
+        if unread and first_unread is None:
+            first_unread = now
+        if not running and not unread and not settled:
+            settled = True  # same lag: give a delegate started a moment ago one more look
+            time.sleep(1.5)
+            continue
+        if not running or now >= deadline:
+            break
+        if unread and now - first_unread >= SETTLE:
+            break  # report what finished; the rest wake the agent next time it stops
+        time.sleep(1)
+
+    if unread:  # the snapshot may lag a call that just read them: look again before waking anyone
+        time.sleep(1.2)
+        fresh = {k: r for k, r in mine(owner)}
+        unread = [(k, fresh[k]) for k, _ in unread if k in fresh and not fresh[k].get("reported")]
+    if not unread:
+        print(quiet)
+        return
+    state["woken"] = (state["woken"] + [k for k, _ in unread])[-200:]
+    state["count"] = state.get("count", 0) + 1
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps(state))
+    except OSError:
+        pass
+    still = [r["label"] for _, r in mine(owner) if r["status"] in LIVE_STATES]
+    many = len(unread) > 1
+    done = ", ".join("{} ({})".format(r["label"], r["status"]) for _, r in unread)
+    reason = (f"[deck] {done} finished. "
+              f"Call the deck `poll` tool to read the result{'s' if many else ''} and carry on with the task. "
+              + (f"Still running: {', '.join(still)}. " if still else "")
+              + "If you have already read these, just say so briefly.")
+    print(json.dumps({"decision": "block" if args.host == "codex" else "continue", "reason": reason}))
+
+
+main()

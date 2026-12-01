@@ -1,0 +1,899 @@
+#!/usr/bin/env python3
+"""deck-view: watch deck's delegates in a terminal window of their own, and answer their questions.
+
+    deck-view [--pid N]
+
+With --pid it follows that deck server (deck opens it that way); without, the session working in this folder,
+else the newest one. Codex and agy open it by themselves in a new terminal window when a delegate starts;
+Claude Code has its own pane, and the pane's "window" button opens this.
+
+Every delegate gets a card while they fit (up to four side by side or in a grid), else a list on the left and
+the selected delegate's full output on the right. A delegate's permission question appears in a yellow bar at
+the bottom (agy can't show deck's dialog, so this is where you answer it there).
+
+  mouse        click a card or row to select it, its buttons to press them, the wheel to scroll
+  ↑ ↓ ← → Tab  select          Enter  open the selected one / back to the cards
+  PgUp PgDn    scroll its output (Home / End: top / follow the end)
+  x  dismiss the selected finished delegate      X  clear every finished one     u  show dismissed again
+  s  stop the selected delegate                  a / A / d  allow / always / deny the open question
+  v  cards / list / automatic                    m  models and effort            n  next deck session
+  ?  help                                        q  close (deck won't reopen it unless a delegate asks you something)
+"""
+import argparse
+import curses
+import json
+import locale
+import math
+import os
+import re
+import sys
+import time
+import unicodedata
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from deck.live import control, heartbeat, read, short_path, snapshots  # noqa: E402
+from deck.paths import STATE  # noqa: E402
+
+GLYPH = {"running": "●", "queued": "○", "done": "✓", "failed": "✗", "killed": "■"}
+LIVE_STATES = ("running", "queued")
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[()][0-9A-B]")
+CARD_MIN_W, CARD_MIN_H = 44, 8
+ITALIC = getattr(curses, "A_ITALIC", 0)
+FRESH = 15
+HOST_NAMES = {"claude": "Claude Code", "codex": "Codex", "agy": "agy"}
+
+C_RUN, C_DONE, C_FAIL, C_WARN, C_ACCENT, C_DIM = 1, 2, 3, 4, 5, 6
+STATUS_COLOR = {"running": C_RUN, "queued": C_DIM, "done": C_DONE, "failed": C_FAIL, "killed": C_DIM}
+
+
+# ---- text -------------------------------------------------------------------------------------
+
+def cw(ch: str) -> int:
+    o = ord(ch)
+    if o < 32 or o == 127 or unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def width(s: str) -> int:
+    return sum(cw(c) for c in s)
+
+
+def clip(s: str, w: int) -> str:
+    out, n = [], 0
+    for c in s:
+        k = cw(c)
+        if k == 0 and c != " ":
+            continue
+        if n + k > w:
+            break
+        out.append(c)
+        n += k
+    return "".join(out)
+
+
+def ellipsis(s: str, w: int) -> str:
+    return s if width(s) <= w else clip(s, max(0, w - 1)) + "…"
+
+
+def wrap(text: str, w: int) -> list[str]:
+    if w <= 0:
+        return []
+    out = []
+    for para in ANSI.sub("", text).replace("\t", "    ").replace("\r", "").split("\n"):
+        para = "".join(c for c in para if cw(c) or c == " ")
+        if not para.strip():
+            out.append("")
+            continue
+        while width(para) > w:
+            cut = clip(para, w)
+            space = cut.rfind(" ")
+            if space > w // 3:
+                cut = cut[:space]
+            out.append(cut.rstrip())
+            para = para[len(cut):].lstrip(" ")
+        out.append(para)
+    return out
+
+
+def duration(s: int) -> str:
+    s = int(s)
+    return f"{s}s" if s < 60 else f"{s // 60}m{s % 60:02d}s" if s < 3600 else f"{s // 3600}h{s % 3600 // 60:02d}m"
+
+
+def short_model(m: str, n: int = 24) -> str:
+    m = m[m.rfind("/") + 1:] if "/" in m else m
+    return ellipsis(m, n)
+
+
+def tokens(n) -> str:
+    if not n:
+        return ""
+    return f"{n / 1e6:.1f}M tok" if n >= 1e6 else f"{n / 1e3:.0f}k tok" if n >= 1e3 else f"{n} tok"
+
+
+# ---- the screen ---------------------------------------------------------------------------------
+
+class View:
+    def __init__(self, scr, pid: int | None):
+        self.scr = scr
+        self.pid = pid
+        self.launched = pid is not None  # deck opened us for one session: close when it ends
+        self.snap: dict | None = None
+        self.ended_at: float | None = None
+        self.kept = False  # a key was pressed after the session ended: stay open
+        self.sel: int | None = None
+        self.mode = "auto"  # auto | grid | list
+        self.opened: int | None = None  # a card opened to the full view with Enter
+        self.offset: dict[int, int] = {}  # run id -> lines scrolled up from the end
+        self.show_dismissed = False
+        self.screen = "main"  # main | settings | help
+        self.flash = ("", 0.0)
+        self.confirm: int | None = None  # run id waiting for "stop? y/n"
+        self.buttons: list[tuple[int, int, int, tuple]] = []  # (row, x0, x1, action)
+        self.regions: list[tuple[int, int, int, int, int]] = []  # (y0, y1, x0, x1, run id): wheel and clicks
+        self.picker: dict | None = None
+        self.set_row = 0
+        self.wraps: dict = {}
+        self.last_beat = 0.0
+
+    # -- data -------------------------------------------------------------------------------------
+    def refresh(self):
+        now = time.time()
+        snap = None
+        if self.pid:
+            snap = read(self.pid)
+            if snap and now - snap.get("updated", 0) > FRESH:
+                snap = None
+        else:
+            found = snapshots()
+            here = [s for s in found if s.get("cwd") == os.getcwd()]
+            snap = (here or found or [None])[0]
+            if snap:
+                self.pid = snap["pid"]
+        if snap:
+            self.snap, self.ended_at = snap, None
+            if now - self.last_beat > 1:
+                heartbeat(self.pid, "open")
+                self.last_beat = now
+        elif self.snap and self.ended_at is None:
+            self.ended_at = now
+            if not self.launched:
+                self.pid = None  # started by hand: pick up the next session that appears
+
+    def runs(self) -> list[dict]:
+        rows = (self.snap or {}).get("runs", [])
+        return [r for r in rows if self.show_dismissed or not r.get("dismissed")]
+
+    def run(self, rid) -> dict | None:
+        return next((r for r in (self.snap or {}).get("runs", []) if r["id"] == rid), None)
+
+    def fix_selection(self, runs: list[dict]):
+        ids = [r["id"] for r in runs]
+        if self.sel in ids:
+            return
+        pick = (next((r for r in runs if r.get("waiting")), None) or next((r for r in runs if r["status"] in LIVE_STATES), None)
+                or (runs[-1] if runs else None))
+        self.sel = pick["id"] if pick else None
+        if self.opened not in ids:
+            self.opened = None
+
+    def press(self, req: dict, ok: str = "") -> bool:
+        if not self.snap:
+            return False
+        reply = control(self.snap["sock"], req)
+        if "error" in reply:
+            self.say(reply["error"])
+            return False
+        if ok:
+            self.say(ok)
+        return True
+
+    def say(self, text: str):
+        self.flash = (text, time.time() + 4)
+
+    def output(self, r: dict, w: int) -> list[tuple[str, str]]:
+        """(kind, line) wrapped to width w, cached until the run's output changes."""
+        key = (r["id"], len(r["lines"]), r["lines"][-1][1][:50] if r["lines"] else "", w)
+        if key in self.wraps:
+            return self.wraps[key]
+        out = []
+        for i, (kind, text) in enumerate(r["lines"]):
+            if i == 0 and kind == "text" and text.startswith("── prompt: "):
+                continue  # already on the line under the title
+            prefix = "$ " if kind == "tool" else ""
+            for i, line in enumerate(wrap(prefix + text, w)):
+                out.append((kind, line))
+        if len(self.wraps) > 64:
+            self.wraps.clear()
+        self.wraps[key] = out
+        return out
+
+    # -- drawing primitives ---------------------------------------------------------------------------
+    def put(self, y: int, x: int, text: str, attr: int = 0, w: int | None = None):
+        H, W = self.scr.getmaxyx()
+        if y < 0 or y >= H or x >= W:
+            return
+        room = W - x - (1 if y == H - 1 else 0)
+        text = clip(text, min(room, w) if w is not None else room)
+        try:
+            self.scr.addstr(y, x, text, attr)
+        except curses.error:
+            pass
+
+    def color(self, c: int) -> int:
+        return curses.color_pair(c) if curses.has_colors() else 0
+
+    def button(self, y: int, x: int, label: str, action: tuple, attr: int | None = None) -> int:
+        """Draw `[ label ]` and remember where it is. Returns the x after it."""
+        text = f"[ {label} ]"
+        self.put(y, x, text, curses.A_BOLD if attr is None else attr)
+        self.buttons.append((y, x, x + width(text), action))
+        return x + width(text) + 1
+
+    def box(self, y: int, x: int, h: int, w: int, attr: int):
+        self.put(y, x, "╭" + "─" * (w - 2) + "╮", attr)
+        for i in range(1, h - 1):
+            self.put(y + i, x, "│", attr)
+            self.put(y + i, x + w - 1, "│", attr)
+        self.put(y + h - 1, x, "╰" + "─" * (w - 2) + "╯", attr)
+
+    # -- the frame ---------------------------------------------------------------------------------------
+    def draw(self):
+        self.scr.erase()
+        self.buttons, self.regions = [], []
+        H, W = self.scr.getmaxyx()
+        if H < 10 or W < 50:
+            self.put(0, 0, "deck-view: make this window bigger", curses.A_BOLD)
+            self.scr.refresh()
+            return
+        top = self.header(W)
+        asks = (self.snap or {}).get("asks", [])
+        bar = 3 if (asks or self.confirm is not None) else 0
+        bottom = H - 1 - bar
+        if not self.snap:
+            self.empty(top, bottom, W, "Waiting for a deck session…  (deck-view follows the one in this folder, "
+                                       "or pass --pid)")
+        elif self.screen == "settings":
+            self.settings(top, bottom, W)
+        elif self.screen == "help":
+            self.help(top, bottom, W)
+        else:
+            runs = self.runs()
+            self.fix_selection(runs)
+            if not runs:
+                hidden = sum(1 for r in self.snap.get("runs", []) if r.get("dismissed"))
+                host = HOST_NAMES.get(self.snap.get("host", ""), "the agent")
+                self.empty(top, bottom, W, f"No delegates yet. Ask {host} to delegate something to another agent."
+                           + (f"  ({hidden} dismissed: u shows them)" if hidden else ""))
+            elif self.layout(runs, bottom - top, W) == "grid" and self.opened is None:
+                self.grid(runs, top, bottom, W)
+            else:
+                self.listing(runs, top, bottom, W)
+        if self.confirm is not None:
+            self.confirm_bar(H - 1 - bar, W)
+        elif asks:
+            self.ask_bar(asks, H - 1 - bar, W)
+        self.hints(H - 1, W)
+        if self.picker:
+            self.draw_picker(H, W)
+        self.scr.noutrefresh()
+        curses.doupdate()
+
+    def header(self, W: int) -> int:
+        s = self.snap or {}
+        host = HOST_NAMES.get(s.get("host", ""), "")
+        title = " deck" + (f" · {host}" if host else "") + (f" · {short_path(s['cwd'])}" if s.get("cwd") else "") + " "
+        runs = s.get("runs", [])
+        live = sum(r["status"] in LIVE_STATES for r in runs)
+        done = sum(r["status"] == "done" for r in runs)
+        bad = sum(r["status"] in ("failed", "killed") for r in runs)
+        asking = len(s.get("asks", [])) or sum(bool(r.get("waiting")) for r in runs)
+        right = "  ".join(x for x in (f"● {live} running" if live else "", f"✓ {done} done" if done else "",
+                                       f"✗ {bad} stopped/failed" if bad else "", f"⚠ {asking} asking" if asking else "") if x) + " "
+        self.put(0, 0, " " * W, curses.A_REVERSE)
+        self.put(0, 0, ellipsis(title, W - width(right) - 2), curses.A_REVERSE | curses.A_BOLD)
+        self.put(0, max(0, W - width(right) - 1), right, curses.A_REVERSE)
+        if self.ended_at:
+            msg = " This deck session has ended. "
+            if self.launched and not self.kept:
+                msg += f"Closing in {max(0, int(30 - (time.time() - self.ended_at)))}s (press any key to keep it). "
+            self.put(1, 0, " " * W, self.color(C_WARN) | curses.A_REVERSE)
+            self.put(1, 1, msg, self.color(C_WARN) | curses.A_REVERSE | curses.A_BOLD)
+            return 2
+        usage = s.get("usage", {})
+        shown = set(s.get("agents", {})) | {s.get("host")}  # the host and the agents on offer, not every CLI ever seen
+        parts = []
+        for agent, u in sorted(usage.items()):
+            if agent not in shown:
+                continue
+            if u.get("windows"):
+                ws = "  ".join(f"{w['label']} {self.meter(w['used'])} {round(w['used'] * 100)}%" for w in u["windows"][:2])
+                parts.append(f"{agent} {ws}")
+            elif u.get("note"):
+                parts.append(f"{agent} {u['note']}")
+        if parts:
+            self.put(1, 1, ellipsis("   ".join(parts), W - 2), curses.A_DIM)
+            return 2
+        return 1
+
+    @staticmethod
+    def meter(used: float, n: int = 8) -> str:
+        k = max(0, min(n, round(used * n)))
+        return "█" * k + "░" * (n - k)
+
+    def empty(self, top: int, bottom: int, W: int, text: str):
+        lines = wrap(text, min(W - 4, 80))
+        y = top + max(0, (bottom - top - len(lines)) // 2)
+        for i, line in enumerate(lines):
+            self.put(y + i, max(2, (W - width(line)) // 2), line, curses.A_DIM)
+
+    def layout(self, runs: list[dict], h: int, W: int) -> str:
+        if self.mode != "auto":
+            return self.mode
+        cols, rows = self.grid_shape(len(runs), W)
+        return "grid" if len(runs) <= 4 and h // rows >= CARD_MIN_H and W // cols >= CARD_MIN_W else "list"
+
+    @staticmethod
+    def grid_shape(n: int, W: int) -> tuple[int, int]:
+        cols = max(1, min(n, W // 50))
+        if n == 4 and cols == 3:
+            cols = 2
+        return cols, math.ceil(n / cols)
+
+    # -- cards ---------------------------------------------------------------------------------------------
+    def grid(self, runs: list[dict], top: int, bottom: int, W: int):
+        cols, rows = self.grid_shape(len(runs), W)
+        h = (bottom - top) // rows
+        for i, r in enumerate(runs):
+            row, col = divmod(i, cols)
+            in_row = min(cols, len(runs) - row * cols)  # a short last row stretches across
+            w = W // in_row
+            x = col * w
+            ch = h if row < rows - 1 else bottom - top - h * (rows - 1)
+            self.card(r, top + row * h, x, ch, (W - x) if col == in_row - 1 else w)
+
+    def card(self, r: dict, y: int, x: int, h: int, w: int):
+        selected = r["id"] == self.sel
+        c = self.color(STATUS_COLOR.get(r["status"], C_DIM))
+        frame = (self.color(C_WARN) if r.get("waiting") else c) | (curses.A_BOLD if selected else curses.A_DIM)
+        self.regions.append((y, y + h, x, x + w, r["id"]))
+        self.box(y, x, h, w, frame)
+        title = f" {GLYPH.get(r['status'], '?')} {r['label']} " + (f"· {short_model(r['model'], 20)} " if r.get("model") else "")
+        if r.get("effort"):
+            title += f"· {r['effort']} "
+        right = f" {r['status']} {duration(r['seconds'])} "
+        if r.get("tokens"):
+            right = f" {tokens(r['tokens'])} ·" + right
+        self.put(y, x + 2, ellipsis(title, w - width(right) - 6), c | curses.A_BOLD)
+        self.put(y, x + w - width(right) - 2, right, c)
+        # the row under the title: what it was asked, and the one big button it needs
+        label, action = (("■ stop", ("stop", r["id"])) if r["status"] in LIVE_STATES else ("✕ dismiss", ("dismiss", r["id"])))
+        bx = x + w - width(label) - 6
+        self.put(y + 1, x + 2, ellipsis(self.prompt(r), max(0, bx - x - 4)), curses.A_DIM)
+        self.button(y + 1, bx, label, action, (self.color(C_FAIL) if label.startswith("■") else self.color(C_ACCENT)) | curses.A_BOLD)
+        body_top = y + 2
+        if r.get("waiting"):
+            self.put(body_top, x + 2, ellipsis(f"⚠ waiting for your approval: {r['waiting']}", w - 4), self.color(C_WARN) | curses.A_BOLD)
+            body_top += 1
+        self.body(r, body_top, y + h - 1, x + 2, w - 4)
+
+    def prompt(self, r: dict) -> str:
+        first = next((t for k, t in r["lines"] if k == "text" and t.startswith("── ")), "")
+        text = first[3:] if first else r.get("title", "")
+        if text.startswith("prompt: "):
+            text = text[len("prompt: "):]
+        return " ".join(text.split())
+
+    def body(self, r: dict, y0: int, y1: int, x: int, w: int):
+        """The tail of a run's output in rows y0..y1-1, scrolled up by its offset."""
+        rows = y1 - y0
+        if rows <= 0 or w <= 0:
+            return
+        lines = self.output(r, w)
+        off = min(self.offset.get(r["id"], 0), max(0, len(lines) - rows))
+        self.offset[r["id"]] = off
+        end = len(lines) - off
+        shown = lines[max(0, end - rows):end]
+        for i, (kind, line) in enumerate(shown):
+            attr = 0
+            if kind == "error":
+                attr = self.color(C_FAIL)
+            elif kind == "tool":
+                attr = self.color(C_ACCENT) | curses.A_DIM
+            elif kind in ("tool_output", "thought"):
+                attr = curses.A_DIM
+            elif line.startswith("──"):
+                attr = curses.A_DIM | curses.A_BOLD
+            self.put(y0 + i, x, line, attr)
+        if off:
+            self.put(y1, x + w - 14, f" ↓ {off} more ", self.color(C_WARN))
+        if not lines:
+            self.put(y0, x, "(no output yet)", curses.A_DIM)
+
+    # -- list + full view ------------------------------------------------------------------------------------
+    def listing(self, runs: list[dict], top: int, bottom: int, W: int):
+        lw = min(38, max(26, W // 4))
+        room = bottom - top - 2  # the two buttons at the bottom of the list
+        per = 2
+        start = 0
+        idx = next((i for i, r in enumerate(runs) if r["id"] == self.sel), 0)
+        if (idx + 1) * per > room:
+            start = idx + 1 - room // per
+        for n, r in enumerate(runs[start:start + room // per]):
+            y = top + n * per
+            selected = r["id"] == self.sel
+            c = self.color(STATUS_COLOR.get(r["status"], C_DIM))
+            base = curses.A_REVERSE if selected else 0
+            self.put(y, 0, " " * lw, base)
+            self.put(y + 1, 0, " " * lw, base)
+            dur = duration(r["seconds"]) + " "
+            num = f"{runs.index(r) + 1}" if runs.index(r) < 9 else " "
+            self.put(y, 0, ellipsis(f"{num} {GLYPH.get(r['status'], '?')} {r['label']}", lw - width(dur) - 1), base | c | curses.A_BOLD)
+            self.put(y, lw - width(dur), dur, base)
+            sub = (f"  ⚠ needs your approval" if r.get("waiting") else
+                   f"  {short_model(r.get('model') or r['agent'], 18)} · {r['status']}" + (" · dismissed" if r.get("dismissed") else ""))
+            self.put(y + 1, 0, ellipsis(sub, lw - 1), base | (self.color(C_WARN) if r.get("waiting") else curses.A_DIM))
+            self.regions.append((y, y + 2, 0, lw, r["id"]))
+        if start + room // per < len(runs):
+            self.put(top + room - 1, 2, f"… {len(runs) - start - room // per} more", curses.A_DIM)
+        x = self.button(bottom - 2, 1, "X clear finished", ("dismiss", "finished"))
+        self.button(bottom - 1, 1, "u hide dismissed" if self.show_dismissed else "u show dismissed", ("toggle-dismissed",), curses.A_DIM)
+        for y in range(top, bottom):
+            self.put(y, lw, "│", curses.A_DIM)
+        r = self.run(self.opened if self.opened is not None else self.sel)
+        if r:
+            self.full(r, top, bottom, lw + 2, W - lw - 3)
+
+    def full(self, r: dict, top: int, bottom: int, x: int, w: int):
+        c = self.color(STATUS_COLOR.get(r["status"], C_DIM))
+        head = f"{GLYPH.get(r['status'], '?')} {r['label']}" + "".join(f" · {v}" for v in (short_model(r.get("model") or "", 40), r.get("effort")) if v)
+        meta = "  ".join(v for v in (f"{r['status']} {duration(r['seconds'])}", tokens(r.get("tokens")),
+                                     f"${r['cost']:.2f}" if r.get("cost") else "") if v)
+        self.put(top, x, ellipsis(head, w - width(meta) - 2), c | curses.A_BOLD)
+        self.put(top, x + w - width(meta), meta, c)
+        bx = x
+        if r["status"] in LIVE_STATES:
+            bx = self.button(top + 1, bx, "■ stop", ("stop", r["id"]), self.color(C_FAIL) | curses.A_BOLD)
+        elif not r.get("dismissed"):
+            bx = self.button(top + 1, bx, "✕ dismiss", ("dismiss", r["id"]), self.color(C_ACCENT) | curses.A_BOLD)
+        if self.opened is not None or self.mode == "list":
+            bx = self.button(top + 1, bx, "⊞ cards", ("cards",), curses.A_DIM)
+        cwd = r.get("cwd") or ""
+        if cwd and self.snap and cwd != self.snap.get("cwd"):
+            self.put(top + 1, bx + 1, ellipsis(f"in {short_path(cwd)}", x + w - bx - 1), curses.A_DIM)
+        y = top + 2
+        for line in wrap(self.prompt(r), w)[:2]:
+            self.put(y, x, line, curses.A_DIM | ITALIC)
+            y += 1
+        if r.get("waiting"):
+            self.put(y, x, ellipsis(f"⚠ waiting for your approval: {r['waiting']}", w), self.color(C_WARN) | curses.A_BOLD)
+            y += 1
+        self.put(y, x, "─" * w, curses.A_DIM)
+        self.regions.append((y + 1, bottom, x, x + w, r["id"]))
+        self.body(r, y + 1, bottom, x, w)
+
+    # -- the bottom bars ------------------------------------------------------------------------------
+    def ask_bar(self, asks: list[dict], y: int, W: int):
+        a = asks[0]
+        warn = self.color(C_WARN)
+        self.put(y, 0, "━" * W, warn)
+        more = f"  (1 of {len(asks)})" if len(asks) > 1 else ""
+        self.put(y + 1, 1, ellipsis(f"⚠ {a['label']} is asking for permission{more}:  {a['what']}", W - 2), warn | curses.A_BOLD)
+        x = self.button(y + 2, 1, "a  Allow", ("answer", a["id"], "allow"), self.color(C_DONE) | curses.A_REVERSE | curses.A_BOLD)
+        if a.get("always"):
+            x = self.button(y + 2, x + 1, "A  Always, this run", ("answer", a["id"], "always"), self.color(C_DONE) | curses.A_BOLD)
+        x = self.button(y + 2, x + 1, "d  Deny", ("answer", a["id"], "deny"), self.color(C_FAIL) | curses.A_REVERSE | curses.A_BOLD)
+        detail = " ".join(a.get("detail", "").split())
+        if detail and detail not in a["what"]:
+            self.put(y + 2, x + 2, ellipsis(detail, W - x - 3), curses.A_DIM)
+
+    def confirm_bar(self, y: int, W: int):
+        r = self.run(self.confirm)
+        self.put(y, 0, "━" * W, self.color(C_FAIL))
+        self.put(y + 1, 1, f"Stop {r['label'] if r else 'it'} and anything it delegated?", curses.A_BOLD)
+        x = self.button(y + 2, 1, "y  Stop it", ("really-stop", self.confirm), self.color(C_FAIL) | curses.A_REVERSE | curses.A_BOLD)
+        self.button(y + 2, x + 1, "n  Keep it running", ("cancel",))
+
+    def hints(self, y: int, W: int):
+        text, until = self.flash
+        if text and time.time() < until:
+            self.put(y, 1, ellipsis(text, W - 2), self.color(C_ACCENT) | curses.A_BOLD)
+            return
+        if self.screen == "settings":
+            hint = "↑↓ agent · Enter model · e effort · r back to defaults · Esc back"
+        elif self.screen == "help":
+            hint = "Esc back"
+        else:
+            hint = "↑↓←→ select · Enter open · PgUp/PgDn scroll · x dismiss · X clear finished · s stop · v layout · m models · ? help · q close"
+        self.put(y, 1, ellipsis(hint, W - 2), curses.A_DIM)
+
+    # -- settings ------------------------------------------------------------------------------------------
+    def agents(self) -> list[tuple[str, dict]]:
+        return sorted((self.snap or {}).get("agents", {}).items())
+
+    def settings(self, top: int, bottom: int, W: int):
+        self.put(top, 1, "Models and effort", curses.A_BOLD)
+        self.put(top + 1, 1, ellipsis("Used from each agent's next run, by every deck session (Claude Code, Codex and agy alike).", W - 2), curses.A_DIM)
+        agents = self.agents()
+        if not agents:
+            self.put(top + 3, 1, "No agents found yet.", curses.A_DIM)
+            return
+        self.set_row = max(0, min(self.set_row, len(agents) - 1))
+        for i, (name, a) in enumerate(agents):
+            y = top + 3 + i * 2
+            if y >= bottom - 1:
+                break
+            selected = i == self.set_row
+            base = curses.A_REVERSE if selected else 0
+            self.put(y, 0, " " * W, base)
+            self.put(y, 1, f"{name:<10}", base | curses.A_BOLD)
+            self.put(y, 12, ellipsis(f"model  {a.get('model') or '(default)'}", 44), base)
+            self.put(y, 58, ellipsis(f"effort {a.get('effort') or '(default)'}", 20), base)
+            x = 80
+            if x + 40 < W:
+                x = self.button(y, x, "model", ("pick-model", name))
+                if a.get("efforts"):
+                    x = self.button(y, x, "effort", ("pick-effort", name))
+                self.button(y, x, "default", ("reset", name), curses.A_DIM)
+            self.regions.append((y, y + 1, 0, W, -1 - i))  # negative ids: settings rows
+        self.button(bottom - 1, 1, "← back", ("back",))
+
+    def save_choice(self, file: str, agent: str, value: str):
+        path = STATE / f"{file}.json"
+        try:
+            table = json.loads(path.read_text())
+        except (OSError, ValueError):
+            table = {}
+        if value:
+            table[agent] = value
+        else:
+            table.pop(agent, None)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(table, indent=1))
+        self.say(f"{agent}: {file[:-1]} {value or '(default)'} from its next run")
+
+    def open_picker(self, kind: str, agent: str):
+        a = dict(self.agents()).get(agent, {})
+        if kind == "model":
+            options = [("", "(default)")] + [(m, d) for m, d in a.get("models", [])]
+            free = not a.get("models")
+        else:
+            options = [("", "(default)")] + [(e, "") for e in a.get("efforts", [])]
+            free = False
+        self.picker = {"kind": kind, "agent": agent, "options": options, "filter": "", "row": 0, "free": free}
+
+    def picker_rows(self) -> list[tuple[str, str]]:
+        p = self.picker
+        needle = p["filter"].lower()
+        return [o for o in p["options"] if not needle or needle in f"{o[0]} {o[1]}".lower()]
+
+    def draw_picker(self, H: int, W: int):
+        p = self.picker
+        w, h = min(W - 4, 90), min(H - 4, 24)
+        y, x = (H - h) // 2, (W - w) // 2
+        for i in range(h):
+            self.put(y + i, x, " " * w)
+        self.box(y, x, h, w, self.color(C_ACCENT) | curses.A_BOLD)
+        self.put(y, x + 2, f" {p['agent']}: {p['kind']} ", self.color(C_ACCENT) | curses.A_BOLD)
+        if p["free"]:
+            self.put(y + 1, x + 2, "This agent can't list its models: type an id and press Enter (empty: default).", curses.A_DIM)
+        self.put(y + 2, x + 2, f"filter: {p['filter']}▏" if not p["free"] else f"model: {p['filter']}▏", curses.A_BOLD)
+        rows = self.picker_rows() if not p["free"] else []
+        p["row"] = max(0, min(p["row"], len(rows) - 1))
+        room = h - 5
+        start = max(0, p["row"] - room + 1)
+        for i, (value, desc) in enumerate(rows[start:start + room]):
+            sel = start + i == p["row"]
+            text = (value or "(default)") + (f" — {desc}" if desc and value else "")
+            self.put(y + 3 + i, x + 2, ellipsis(text, w - 4), curses.A_REVERSE if sel else 0)
+            self.buttons.append((y + 3 + i, x + 2, x + w - 2, ("pick", start + i)))
+        self.put(y + h - 1, x + 2, " Enter choose · Esc cancel ", curses.A_DIM)
+
+    def help(self, top: int, bottom: int, W: int):
+        text = (__doc__ or "").split("\n\n", 1)[1]
+        for i, line in enumerate(text.splitlines()):
+            if top + i >= bottom - 1:
+                break
+            self.put(top + i, 1, line, curses.A_BOLD if i == 0 else 0)
+        self.button(bottom - 1, 1, "← back", ("back",))
+
+    # -- input -------------------------------------------------------------------------------------------
+    def act(self, action: tuple) -> str | None:
+        kind = action[0]
+        if kind == "dismiss":
+            target = action[1]
+            if target == "finished":
+                self.press({"op": "dismiss", "id": "finished"}, "cleared every finished delegate (u shows them again)")
+            else:
+                r = self.run(target)
+                if r and r["status"] in LIVE_STATES:
+                    self.say(f"{r['label']} is still running: s stops it")
+                elif self.press({"op": "dismiss", "id": target}, f"dismissed {r['label'] if r else target} (u shows it again)"):
+                    if self.opened == target:
+                        self.opened = None
+        elif kind == "stop":
+            r = self.run(action[1])
+            if r and r["status"] in LIVE_STATES:
+                self.confirm = action[1]
+        elif kind == "really-stop":
+            self.press({"op": "stop", "id": action[1]}, "stopped")
+            self.confirm = None
+        elif kind == "cancel":
+            self.confirm = None
+        elif kind == "answer":
+            self.press({"op": "answer", "ask": action[1], "answer": action[2]},
+                       {"allow": "allowed", "always": "allowed for the rest of this run", "deny": "denied"}[action[2]])
+        elif kind == "toggle-dismissed":
+            self.show_dismissed = not self.show_dismissed
+        elif kind == "cards":
+            self.opened = None
+            if self.mode == "list":
+                self.mode = "grid"
+        elif kind == "back":
+            self.screen = "main"
+        elif kind == "pick-model":
+            self.open_picker("model", action[1])
+        elif kind == "pick-effort":
+            self.open_picker("effort", action[1])
+        elif kind == "reset":
+            self.save_choice("models", action[1], "")
+            self.save_choice("efforts", action[1], "")
+        elif kind == "pick" and self.picker:
+            self.picker["row"] = action[1]
+            self.choose()
+        return None
+
+    def choose(self):
+        p = self.picker
+        if p["free"]:
+            value = p["filter"].strip()
+        else:
+            rows = self.picker_rows()
+            if not rows:
+                return
+            value = rows[p["row"]][0]
+        self.save_choice("models" if p["kind"] == "model" else "efforts", p["agent"], value)
+        self.picker = None
+
+    def move(self, dx: int, dy: int):
+        runs = self.runs()
+        if not runs:
+            return
+        ids = [r["id"] for r in runs]
+        i = ids.index(self.sel) if self.sel in ids else 0
+        H, W = self.scr.getmaxyx()
+        if self.layout(runs, H - 4, W) == "grid" and self.opened is None:
+            cols, _ = self.grid_shape(len(runs), W)
+            i += dx + dy * cols
+        else:
+            i += dy or dx
+        self.sel = ids[max(0, min(len(ids) - 1, i))]
+        if self.opened is not None:
+            self.opened = self.sel
+
+    def scroll(self, rid, lines: int):
+        if rid is None or rid < 0:
+            return
+        self.offset[rid] = max(0, self.offset.get(rid, 0) + lines)
+
+    def key(self, ch) -> str | None:
+        if self.ended_at:
+            self.kept = True
+        if self.picker:
+            return self.picker_key(ch)
+        if ch == curses.KEY_MOUSE:
+            return self.mouse()
+        if ch == curses.KEY_RESIZE:
+            return None
+        if self.confirm is not None:
+            if ch in ("y", "Y", "\n"):
+                return self.act(("really-stop", self.confirm))
+            if ch in ("n", "N", "\x1b", "q"):
+                self.confirm = None
+            return None
+        if self.screen == "settings":
+            return self.settings_key(ch)
+        if self.screen == "help":
+            if ch in ("\x1b", "q", "?", "\n"):
+                self.screen = "main"
+            return None
+        asks = (self.snap or {}).get("asks", [])
+        if ch == "q":
+            return "quit"
+        if ch == "\x1b":
+            self.opened = None
+        elif ch in (curses.KEY_UP, "k"):
+            self.move(0, -1)
+        elif ch in (curses.KEY_DOWN, "j"):
+            self.move(0, 1)
+        elif ch in (curses.KEY_LEFT, "h", curses.KEY_BTAB):
+            self.move(-1, 0)
+        elif ch in (curses.KEY_RIGHT, "l", "\t"):
+            self.move(1, 0)
+        elif ch in ("\n", "\r", curses.KEY_ENTER):
+            self.opened = None if self.opened is not None else self.sel
+        elif ch == curses.KEY_PPAGE:
+            self.scroll(self.opened or self.sel, max(3, self.scr.getmaxyx()[0] // 2))
+        elif ch == curses.KEY_NPAGE:
+            self.scroll(self.opened or self.sel, -max(3, self.scr.getmaxyx()[0] // 2))
+        elif ch == curses.KEY_HOME:
+            self.scroll(self.opened or self.sel, 10**6)
+        elif ch == curses.KEY_END:
+            self.offset[self.opened or self.sel] = 0
+        elif ch in ("x", curses.KEY_DC) and self.sel is not None:
+            self.act(("dismiss", self.sel))
+        elif ch == "X":
+            self.act(("dismiss", "finished"))
+        elif ch == "u":
+            self.act(("toggle-dismissed",))
+        elif ch == "s" and self.sel is not None:
+            r = self.run(self.sel)
+            if r and r["status"] in LIVE_STATES:
+                self.confirm = self.sel
+            else:
+                self.say("that one isn't running")
+        elif ch in ("a", "A", "d") and asks:
+            a = asks[0]
+            answer = {"a": "allow", "A": "always", "d": "deny"}[ch]
+            if answer == "always" and not a.get("always"):
+                self.say("\"always\" isn't offered for this one: a or d")
+            else:
+                self.act(("answer", a["id"], answer))
+        elif ch == "v":
+            self.mode = {"auto": "grid", "grid": "list", "list": "auto"}[self.mode]
+            self.opened = None
+            self.say(f"layout: {self.mode}")
+        elif ch == "m":
+            self.screen = "settings"
+        elif ch == "?":
+            self.screen = "help"
+        elif ch == "n":
+            pids = sorted(s["pid"] for s in snapshots())
+            if len(pids) > 1 and self.pid in pids:
+                self.pid = pids[(pids.index(self.pid) + 1) % len(pids)]
+                self.sel = self.opened = None
+                self.refresh()
+                self.say(f"following the deck session in {short_path((self.snap or {}).get('cwd', '?'))}")
+            else:
+                self.say("there's no other deck session running")
+        elif isinstance(ch, str) and ch.isdigit() and ch != "0":
+            runs = self.runs()
+            if int(ch) <= len(runs):
+                self.sel = runs[int(ch) - 1]["id"]
+                if self.opened is not None:
+                    self.opened = self.sel
+        return None
+
+    def settings_key(self, ch):
+        agents = self.agents()
+        if ch in ("\x1b", "q", "m"):
+            self.screen = "main"
+        elif ch in (curses.KEY_UP, "k"):
+            self.set_row = max(0, self.set_row - 1)
+        elif ch in (curses.KEY_DOWN, "j"):
+            self.set_row = min(len(agents) - 1, self.set_row + 1)
+        elif agents and ch in ("\n", "\r", curses.KEY_ENTER):
+            self.open_picker("model", agents[self.set_row][0])
+        elif agents and ch == "e":
+            if agents[self.set_row][1].get("efforts"):
+                self.open_picker("effort", agents[self.set_row][0])
+            else:
+                self.say(f"{agents[self.set_row][0]} has no effort setting")
+        elif agents and ch == "r":
+            self.act(("reset", agents[self.set_row][0]))
+        elif ch == curses.KEY_MOUSE:
+            self.mouse()
+        return None
+
+    def picker_key(self, ch):
+        p = self.picker
+        if ch == "\x1b":
+            self.picker = None
+        elif ch in ("\n", "\r", curses.KEY_ENTER):
+            self.choose()
+        elif ch == curses.KEY_UP:
+            p["row"] = max(0, p["row"] - 1)
+        elif ch == curses.KEY_DOWN:
+            p["row"] += 1
+        elif ch == curses.KEY_PPAGE:
+            p["row"] = max(0, p["row"] - 10)
+        elif ch == curses.KEY_NPAGE:
+            p["row"] += 10
+        elif ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+            p["filter"] = p["filter"][:-1]
+            p["row"] = 0
+        elif ch == curses.KEY_MOUSE:
+            self.mouse()
+        elif isinstance(ch, str) and ch.isprintable():
+            p["filter"] += ch
+            p["row"] = 0
+        return None
+
+    def mouse(self):
+        try:
+            _, mx, my, _, state = curses.getmouse()
+        except curses.error:
+            return None
+        up = getattr(curses, "BUTTON4_PRESSED", 0x80000)
+        down = getattr(curses, "BUTTON5_PRESSED", 0x200000)
+        hit = next((reg[4] for reg in reversed(self.regions) if reg[0] <= my < reg[1] and reg[2] <= mx < reg[3]), None)
+        if state & up:
+            self.scroll(hit if hit is not None else self.sel, 3)
+            return None
+        if state & down:
+            self.scroll(hit if hit is not None else self.sel, -3)
+            return None
+        double = bool(state & curses.BUTTON1_DOUBLE_CLICKED)
+        if not (double or state & (curses.BUTTON1_CLICKED | curses.BUTTON1_RELEASED)):
+            return None  # a press is followed by its click or release: act once, on that
+        for y, x0, x1, action in reversed(self.buttons):
+            if y == my and x0 <= mx < x1:
+                return self.act(action)
+        if hit is None:
+            return None
+        if hit < 0:  # a settings row
+            self.set_row = -1 - hit
+            return None
+        if double:
+            self.opened = None if self.opened is not None else hit  # double click opens / closes
+        self.sel = hit
+        if self.opened is not None:
+            self.opened = hit
+        return None
+
+
+def main_loop(scr, pid):
+    curses.curs_set(0)
+    curses.use_default_colors()
+    if curses.has_colors():
+        for n, c in ((C_RUN, curses.COLOR_CYAN), (C_DONE, curses.COLOR_GREEN), (C_FAIL, curses.COLOR_RED),
+                     (C_WARN, curses.COLOR_YELLOW), (C_ACCENT, curses.COLOR_MAGENTA), (C_DIM, -1)):
+            curses.init_pair(n, c, -1)
+    curses.mousemask(curses.ALL_MOUSE_EVENTS)
+    # keep ncurses' click interval: with mouseinterval(0) it loses the release of the second click and then
+    # every click after it (SGR mouse, ncurses 6.5), which made buttons work once and never again
+    scr.keypad(True)
+    scr.timeout(250)
+    try:
+        curses.set_escdelay(25)
+    except AttributeError:
+        pass
+    v = View(scr, pid)
+    last = 0.0
+    while True:
+        now = time.time()
+        if now - last > 0.5:
+            v.refresh()
+            last = now
+        if v.ended_at and v.launched and not v.kept and now - v.ended_at > 30:
+            break
+        v.draw()
+        try:
+            ch = scr.get_wch()
+        except curses.error:
+            continue
+        except KeyboardInterrupt:
+            break
+        if v.key(ch) == "quit":
+            break
+    if v.pid and not v.ended_at:
+        heartbeat(v.pid, "closed")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="deck's terminal viewer", formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog=(__doc__ or "").split("\n\n", 2)[2])
+    ap.add_argument("--pid", type=int, help="follow this deck server (default: the one in this folder, else the newest)")
+    args = ap.parse_args()
+    locale.setlocale(locale.LC_ALL, "")
+    os.environ.setdefault("ESCDELAY", "25")
+    sys.stdout.write("\x1b]0;deck\x07")  # window title
+    sys.stdout.flush()
+    curses.wrapper(main_loop, args.pid)
+
+
+if __name__ == "__main__":
+    main()

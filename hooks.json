@@ -1,0 +1,11 @@
+{
+  "deck": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./daemon/bin/deck-stop-hook --host agy",
+        "timeout": 900
+      }
+    ]
+  }
+}

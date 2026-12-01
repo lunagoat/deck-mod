@@ -2,7 +2,9 @@
 """A tiny ACP agent for tests: speaks the protocol deck uses, and logs what it received to $FAKE_ACP_LOG.
 
 Prompt keywords: "REQUEST-PERMISSION" -> request permission to run `rm -rf build` and report the answer;
-"CRASH-NOW" -> exit with an error; "HANG-NOW" -> never answer.
+"CHATTY" -> thirty lines of output with a few tool calls ("CHATTY SLOW": then hang);
+"TRY-CONTROL" -> try to press deck-view's buttons through deck-ctl and report what deck said;
+"CRASH-NOW" -> exit with an error; "HANG-NOW" -> never answer; "SLEEP-90" -> answer after 90 s.
 """
 import json
 import os
@@ -71,9 +73,28 @@ def main():
                 sys.exit(3)
             if "HANG-NOW" in text:
                 time.sleep(600)
+            if "SLEEP-" in text:  # SLEEP-90: answer after 90 seconds
+                time.sleep(int(text.split("SLEEP-", 1)[1].split()[0]))
+            if "CHATTY" in text:  # a long-ish run with tool calls, for the viewer tests
+                for i in range(1, 31):
+                    if i % 6 == 0:
+                        update(sid, sessionUpdate="tool_call", toolCallId=f"c{i}", title=f"rg pattern{i}", kind="execute",
+                               status="completed", rawInput={"command": f"rg -n 'pattern{i}' src/"})
+                    update(sid, sessionUpdate="agent_message_chunk",
+                           content={"type": "text", "text": f"Step {i}: looked at module_{i}.py and it reads fine; "
+                                                            "nothing to change in this one, moving on to the next file.\n"})
+                    time.sleep(0.05)
+                if "SLOW" in text:
+                    time.sleep(600)
             update(sid, sessionUpdate="agent_message_chunk", content={"type": "text", "text": "Hello "})
             update(sid, sessionUpdate="agent_message_chunk", content={"type": "text", "text": "world\n"})
             answer = ""
+            if "TRY-CONTROL" in text:  # a delegate trying deck-view's buttons through deck-ctl
+                import subprocess
+                ctl = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "daemon", "bin", "deck-ctl")
+                r = subprocess.run([sys.executable, ctl, os.environ.get("DECK_SOCK", ""), "dismiss", "finished"],
+                                   capture_output=True, text=True)
+                answer = "CONTROL: " + r.stdout.strip()
             if "REQUEST-PERMISSION" in text:
                 # a different command each time, so deck's "you just said yes to exactly this" memory doesn't apply
                 n = sum('"permission_response"' in l for l in open(LOG)) if LOG and os.path.exists(LOG) else 0
@@ -93,6 +114,8 @@ def main():
                 update(sid, sessionUpdate="tool_call_update", toolCallId="t1", status="in_progress", title=cmd,
                        rawInput={"command": cmd})
                 update(sid, sessionUpdate="tool_call_update", toolCallId="t1", status="completed")
+                update(sid, sessionUpdate="agent_message_chunk", content={"type": "text", "text": answer + "\n"})
+            if answer.startswith("CONTROL"):
                 update(sid, sessionUpdate="agent_message_chunk", content={"type": "text", "text": answer + "\n"})
             update(sid, sessionUpdate="usage_update", used=1234, size=200000)
             send({"id": mid, "result": {"stopReason": "end_turn", "usage": {"totalTokens": 1500}}})

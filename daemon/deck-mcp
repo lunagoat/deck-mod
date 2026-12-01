@@ -1,27 +1,49 @@
 #!/usr/bin/env python3
-"""MCP server (stdio) that runs deck's Hub in-process, so Claude Code can delegate to other coding agents.
+"""MCP server (stdio) that runs deck's Hub in-process, so a coding agent can delegate to other coding agents.
 
-The server lives as long as the Claude Code session. Tools: agents, delegate, wait, poll, reply, stop.
-When a delegate wants to do something risky, the confirm/deny question goes to Claude Code as an MCP
-elicitation (a native dialog); a client without elicitation gets a deny, never a silent allow.
+    deck-mcp [--host claude|codex|agy]
+
+The host is the agent deck runs inside (Claude Code, Codex or Antigravity's agy): it is the primary, never a
+delegate, and it decides a few things:
+  - where the project is: Claude Code starts this server in the project; Codex starts it in the plugin's
+    folder, so the folder comes from the calling thread's rollout file; agy says it via MCP roots.
+  - how a delegate's permission question reaches you: Claude Code and Codex show MCP elicitation as a native
+    dialog; agy accepts elicitation but answers every one with "cancel" without showing it, so there the
+    question goes to deck-view (the terminal viewer), which also pops up a desktop notification.
+  - whether deck-view opens in its own terminal window (Codex and agy have no pane for plugins). Never with
+    viewer = "off" in config.toml, or with DECK_HEADLESS set (the tests set it).
+
+The server lives as long as the host session. Tools: agents, delegate, wait, poll, reply, stop, view, settings.
+Inside a delegate (DECK_RUN or DECK_NESTED set) it serves no tools at all: delegates already have
+`deck-delegate`, and a nested deck would start more agents (agy's `/usage` would load deck again, and so on).
 """
+import argparse
 import asyncio
 import json
 import os
+import shutil
 import sys
+import time
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import time  # noqa: E402
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 
 from deck.core import Hub, load_config  # noqa: E402
 from deck.adapters import EFFORTS  # noqa: E402
 from deck.models import list_models  # noqa: E402
 from deck.paths import STATE  # noqa: E402
 
-LIVE = STATE / "live"  # snapshots the Claude Code mod reads to draw its pane
-WAIT = 100  # seconds per call, under Claude Code's tool timeout
+LIVE = STATE / "live"  # snapshots the pane and deck-view read
+VIEW = HERE / "deck-view"
+CTL = HERE / "bin" / "deck-ctl"
+HOSTS = ("claude", "codex", "agy")
+WAIT = int(os.environ.get("DECK_WAIT") or 100)  # seconds per call, under the host's tool timeout
+LINES = 300  # output lines per delegate in the snapshot
+TERMINALS = [("ghostty", ["-e"]), ("kitty", ["--"]), ("foot", []), ("wezterm", ["start", "--"]),
+             ("alacritty", ["-e"]), ("konsole", ["-e"]), ("gnome-terminal", ["--"]), ("xfce4-terminal", ["-x"]),
+             ("xterm", ["-e"])]
 
 TOOLS = [
     {"name": "agents", "description": "List the installed coding agents available to delegate to and what each is good at.", "inputSchema": {"type": "object", "properties": {}}},
@@ -42,40 +64,216 @@ TOOLS = [
                      "required": ["id", "text"]}},
     {"name": "stop", "description": "Stop a delegate and its subagents.",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}},
+    {"name": "view", "description": "Open deck-view, deck's live viewer of every delegate, in a terminal window. Use when the "
+                                     "user asks to see or watch the delegates.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "settings",
+     "description": "Show or change the model and reasoning effort deck uses for each agent. No arguments: list them. "
+                    "With agent and model and/or effort: set them (an empty string goes back to the agent's default). "
+                    "Only change these when the user asks.",
+     "inputSchema": {"type": "object", "properties": {
+         "agent": {"type": "string"}, "model": {"type": "string"}, "effort": {"type": "string"}}}},
 ]
 
 
+def inert():
+    """Nested inside a delegate: answer the handshake, offer nothing, start nothing."""
+    for line in sys.stdin:
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        mid, method = m.get("id"), m.get("method")
+        if mid is None or not method:
+            continue
+        if method == "initialize":
+            result = {"protocolVersion": (m.get("params") or {}).get("protocolVersion", "2024-11-05"),
+                      "capabilities": {"tools": {}}, "serverInfo": {"name": "deck", "version": "0.3.0"}}
+        elif method == "tools/list":
+            result = {"tools": []}
+        else:
+            result = {}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+        sys.stdout.flush()
+
+
+def parent_cwd() -> str | None:
+    try:
+        return os.readlink(f"/proc/{os.getppid()}/cwd")
+    except OSError:
+        return None
+
+
+def codex_thread_cwd(thread: str) -> str | None:
+    """Codex keeps every thread in ~/.codex/sessions/Y/M/D/rollout-<time>-<thread id>.jsonl; the first line
+    (session_meta) says where the thread works."""
+    if not thread or "/" in thread:
+        return None
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    for f in sorted((home / "sessions").glob(f"*/*/*/rollout-*{thread}.jsonl"), reverse=True)[:1]:
+        try:
+            with f.open() as fh:
+                meta = json.loads(fh.readline()).get("payload", {})
+            return meta.get("cwd")
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def terminal_command(cfg: dict) -> list[str] | None:
+    """How to run a program in a new terminal window: the config's, $TERMINAL's, or the first one installed."""
+    if cfg.get("terminal"):
+        return [str(x) for x in cfg["terminal"]]
+    known = dict(TERMINALS)
+    env = os.environ.get("TERMINAL", "").split()
+    if env and shutil.which(env[0]):
+        return env + (known.get(os.path.basename(env[0]), ["-e"]) if len(env) == 1 else [])
+    for name, args in TERMINALS:
+        if shutil.which(name):
+            return [name, *args]
+    return None
+
+
 class Server:
-    def __init__(self):
+    def __init__(self, host: str):
+        self.host = host
         self.dirty = True
-        self.hub = Hub(load_config(), notify=self.touch)
+        self.cfg = load_config()
+        self.hub = Hub(self.cfg, notify=self.touch, host=host)
         self.hub.asker = self.ask
-        self.cwd = os.getcwd()
+        self.cwd = os.getcwd() if host == "claude" else (
+            (os.environ.get("PWD") if host == "agy" else None) or parent_cwd() or os.getcwd())
+        self.roots: list[str] = []  # the client's workspace roots (agy sends them)
+        self.client_caps: dict = {}
         self.elicit = False
+        self.elicit_broken = False  # the host accepts elicitation but never shows it (agy): use deck-view
         self.out = sys.stdout
         self.n = 0
         self.waiting: dict[int, asyncio.Future] = {}
         self.model_lists: dict[str, list] = {}  # agent -> [[id, description]] its CLI offers, filled in the background
-        self.top: list = []  # runs started from Claude Code, in order
+        self.top: list = []  # runs started by the host, in order
+        self.viewer_launched = 0.0
+        self.beat = LIVE / f"{os.getpid()}.viewer"  # deck-view touches it while it's open
+        self.changed: asyncio.Event | None = None
 
-    # -- live snapshot, for the mod's pane ------------------------------------------------
+    # -- where things happen ---------------------------------------------------------------
+    async def cwd_for(self, meta: dict) -> str:
+        """The project folder of the conversation making this call."""
+        if self.host == "agy" and not self.roots and "roots" in self.client_caps:
+            try:  # the first call can beat the answer to roots/list
+                await asyncio.wait_for(self.load_roots(), 3)
+            except asyncio.TimeoutError:
+                pass
+        found = None
+        if self.host == "codex":
+            turn = meta.get("x-codex-turn-metadata") or {}
+            found = turn.get("cwd") or codex_thread_cwd(meta.get("threadId") or turn.get("thread_id") or "")
+        elif self.host == "agy":
+            found = self.roots[0] if self.roots else None
+        found = found or self.cwd
+        return found if found and os.path.isdir(found) else os.getcwd()
+
+    def owner_for(self, meta: dict) -> str:
+        """Which host conversation made this call, so that conversation's Stop hook can find its delegates."""
+        if self.host == "codex":
+            return str(meta.get("threadId") or (meta.get("x-codex-turn-metadata") or {}).get("thread_id") or "")
+        if self.host == "agy":
+            return str(meta.get("antigravity.google/conversation_id") or "")
+        return ""
+
+    async def load_roots(self):
+        try:
+            r = await self.request("roots/list", {})
+        except Exception:  # noqa: BLE001 - not every client has roots
+            return
+        paths = []
+        for root in r.get("roots") or []:
+            u = urlparse(str(root.get("uri", "")))
+            if u.scheme == "file" and os.path.isdir(unquote(u.path)):
+                paths.append(unquote(u.path))
+        if paths:
+            self.roots = paths
+            if not self.top:
+                self.cwd = paths[0]
+            self.dirty = True
+
+    # -- deck-view ---------------------------------------------------------------------------
+    def viewer_alive(self) -> bool:
+        try:
+            return time.time() - self.beat.stat().st_mtime < 5 and self.beat.read_text().strip() != "closed"
+        except OSError:
+            return False
+
+    def viewer_closed_by_you(self) -> bool:
+        try:
+            return self.beat.read_text().strip() == "closed"
+        except OSError:
+            return False
+
+    def open_viewer(self, why: str, force: bool = False) -> str:
+        """Open deck-view in a new terminal window, unless one is already showing this session."""
+        if self.viewer_alive():
+            return "deck-view is already open"
+        mode = self.cfg.get("viewer", "auto")
+        if os.environ.get("DECK_HEADLESS"):
+            return "deck-view isn't opened in headless mode (DECK_HEADLESS)"
+        if mode == "off":
+            return "deck-view is set not to open (viewer = \"off\"): run deck-view yourself"
+        if not force and ((mode == "auto" and self.host == "claude") or self.viewer_closed_by_you()):
+            return "deck-view isn't opened automatically here"
+        if time.time() - self.viewer_launched < 15:
+            return "deck-view is starting"
+        term = terminal_command(self.cfg)
+        if not term:
+            return "no terminal emulator found: set terminal = [...] in ~/.config/deck/config.toml, or run deck-view"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("DECK_")}
+        try:
+            import subprocess
+            subprocess.Popen([*term, sys.executable, str(VIEW), "--pid", str(os.getpid())], env=env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True, cwd=self.cwd if os.path.isdir(self.cwd) else None)
+        except OSError as e:
+            return f"couldn't open a terminal ({e}); run deck-view yourself"
+        self.viewer_launched = time.time()
+        return f"opened deck-view ({why})"
+
+    def on_viewer_ask(self, a):
+        self.open_viewer("a delegate is asking for permission", force=True)
+        if self.cfg.get("notify", True) and not os.environ.get("DECK_HEADLESS") and shutil.which("notify-send"):
+            import subprocess
+            try:
+                subprocess.Popen(["notify-send", "-a", "deck", "-u", "critical", f"deck: {a.run.label} is asking",
+                                  f"{a.what}\nAnswer it in deck-view."], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError:
+                pass
+
+    # -- live snapshot, for the pane and deck-view ---------------------------------------------
     def touch(self, run=None):
         self.dirty = True
+        if self.changed:
+            self.changed.set()  # write the snapshot now, not on the next second: the Stop hook reads it
 
     def snapshot(self) -> dict:
         runs = []
         for r in sorted(self.hub.runs.values(), key=lambda r: r.rid):
             runs.append({"id": r.rid, "label": r.label, "agent": r.agent, "status": r.status, "seconds": int(r.elapsed),
-                         "effort": r.effort, "parent": r.parent.label if r.parent else None, "top": r in self.top, "reported": r.reported, "waiting": r.waiting, "model": r.model,
-                         "tokens": r.tokens, "cost": r.cost,
-                         "lines": [[k, t[:1500]] for k, t in r.lines[-80:] if k != "info"]})
+                         "effort": r.effort, "parent": r.parent.label if r.parent else None, "top": r in self.top,
+                         "reported": r.reported, "waiting": r.waiting, "model": r.model, "tokens": r.tokens,
+                         "cost": r.cost, "dismissed": r.dismissed, "owner": r.owner, "cwd": r.cwd,
+                         "title": r.task.title, "ended": r.ended,
+                         "lines": [[k, t[:2000]] for k, t in r.lines[-LINES:] if k != "info"]})
         usage = {a: {"note": u.note, "windows": [{"label": w.label, "used": w.used, "resetsAt": w.resets_at}
                                                   for w in u.windows]} for a, u in self.hub.usage.data.items()}
         agents = {n: {"model": self.hub.models.get(n, ""), "effort": self.hub.efforts.get(n, ""),
                       "models": self.model_lists.get(n, []), "efforts": EFFORTS.get(n, [])}
                   for n in sorted(self.hub.available())}
-        return {"pid": os.getpid(), "ppid": os.getppid(), "cwd": self.cwd, "updated": time.time(), "runs": runs,
-                "usage": usage, "agents": agents}
+        asks = [{"id": a.id, "run": a.run.rid, "label": a.run.label, "tool": a.tool, "what": a.what,
+                 "detail": a.detail, "always": a.always, "age": int(time.time() - a.asked)}
+                for a in sorted(self.hub.asks.values(), key=lambda a: a.id)]
+        return {"pid": os.getpid(), "ppid": os.getppid(), "host": self.host, "cwd": self.cwd, "updated": time.time(),
+                "sock": self.hub.sock_path, "ctl": str(CTL), "view": str(VIEW), "viewer": self.viewer_alive(),
+                "runs": runs, "usage": usage, "agents": agents, "asks": asks}
 
     async def load_models(self):
         for n in sorted(self.hub.available()):
@@ -85,30 +283,49 @@ class Server:
                 self.model_lists[n] = []
             self.dirty = True
 
+    @staticmethod
+    def prune():
+        """Snapshots of servers that died without cleaning up (a host may SIGKILL its MCP servers)."""
+        for f in LIVE.iterdir():
+            if f.suffix in (".json", ".viewer", ".tmp") and f.stem.isdigit() and not Path(f"/proc/{f.stem}").exists():
+                f.unlink(missing_ok=True)
+
     async def publish(self):
         LIVE.mkdir(parents=True, exist_ok=True)
+        self.prune()
         path = LIVE / f"{os.getpid()}.json"
         asyncio.create_task(self.hub.refresh_usage())  # codex and agy limits are free to read
         asyncio.create_task(self.load_models())
-        n = 0
+        self.changed = asyncio.Event()
+        n, last_tick = 0, 0.0
         try:
             while True:
                 before = (dict(self.hub.models), dict(self.hub.efforts))
-                self.hub.reload_choices()  # the settings pane writes these files
+                self.hub.reload_choices()  # the settings pane and deck-view write these files
                 self.dirty = self.dirty or before != (self.hub.models, self.hub.efforts)
-                if self.dirty or any(r.live for r in self.hub.runs.values()) or n % 5 == 0:
+                second = time.monotonic() - last_tick >= 1
+                if second:
+                    last_tick = time.monotonic()
+                    n += 1
+                    if n % 300 == 0:
+                        asyncio.create_task(self.hub.refresh_usage())
+                busy = any(r.live for r in self.hub.runs.values()) or self.hub.asks
+                if self.dirty or (second and (busy or n % 5 == 0)):  # changes at once; clocks every second
                     self.dirty = False
                     tmp = path.with_suffix(".tmp")
                     tmp.write_text(json.dumps(self.snapshot()))
-                    tmp.replace(path)  # the mod never reads half a file
-                n += 1
-                if n % 300 == 0:
-                    asyncio.create_task(self.hub.refresh_usage())
-                await asyncio.sleep(1)
+                    tmp.replace(path)  # readers never see half a file
+                await asyncio.sleep(0.2)  # at most five writes a second, however busy the delegates are
+                try:
+                    await asyncio.wait_for(self.changed.wait(), 0.8)
+                except asyncio.TimeoutError:
+                    pass
+                self.changed.clear()
         finally:
             path.unlink(missing_ok=True)
+            self.beat.unlink(missing_ok=True)
 
-    # -- wire -----------------------------------------------------------------------------
+    # -- wire ---------------------------------------------------------------------------------
     def send(self, msg: dict):
         self.out.write(json.dumps({"jsonrpc": "2.0", **msg}) + "\n")
         self.out.flush()
@@ -120,28 +337,42 @@ class Server:
         self.send({"id": self.n, "method": method, "params": params})
         return await fut
 
+    def viewer_approvals(self) -> bool:
+        return (self.cfg.get("approvals") == "viewer" or self.host == "agy" or self.elicit_broken
+                or (not self.elicit and self.host != "claude"))
+
     async def ask(self, run, tool, inp, always_key) -> str:
-        """Hub asker: a native Claude Code dialog through MCP elicitation."""
+        """Hub asker: the host's native dialog through MCP elicitation, or deck-view where there is none."""
+        if self.viewer_approvals():
+            return await self.hub.ask_viewer(run, tool, inp, always_key, on_ask=self.on_viewer_ask)
         if not self.elicit:
             return "deny"
         what = f"{run.label} wants to use {tool}: " + (inp.get("command") or json.dumps(inp))[:300]
         props = {"always": {"type": "boolean", "default": False, "title": "Always allow this kind of action for this run"}}
+        sent = time.time()
         try:
             r = await self.request("elicitation/create", {
                 "message": what + "\n\nAccept to allow, Decline to deny.",
                 "requestedSchema": {"type": "object", "properties": props if always_key else {}}})
         except Exception:  # noqa: BLE001 - fail closed
             return "deny"
+        if r.get("action") == "cancel" and time.time() - sent < 1.0 and self.host != "claude":
+            # nobody answers that fast: the host dropped the dialog without showing it. Ask in deck-view instead.
+            self.elicit_broken = True
+            return await self.hub.ask_viewer(run, tool, inp, always_key, on_ask=self.on_viewer_ask)
         if r.get("action") != "accept":
             return "deny"
         return "always" if always_key and r.get("content", {}).get("always") else "allow"
 
-    # -- tools ----------------------------------------------------------------------------
+    # -- tools ----------------------------------------------------------------------------------
     def row(self, r) -> str:
-        return f"#{r.rid} {r.label}: {r.status} ({int(r.elapsed)}s)" + (f" waiting for approval: {r.waiting}" if r.waiting else "")
+        where = " (answer it in deck-view)" if r.waiting and self.viewer_approvals() else ""
+        return f"#{r.rid} {r.label}: {r.status} ({int(r.elapsed)}s)" + (
+            f" waiting for approval: {r.waiting}{where}" if r.waiting else "")
 
     async def finished(self, r) -> str:
         r.reported = True
+        self.touch()
         return f"[{r.label} {r.status}]\n{await self.hub.report(r)}"
 
     async def wait_for(self, r) -> str:
@@ -149,7 +380,8 @@ class Server:
         while r.live and asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(0.5)
         if r.live:
-            return f"STILL RUNNING (id={r.rid}). Call wait again, or keep working and poll."
+            return f"STILL RUNNING (id={r.rid}). Call wait again, or keep working and poll." + (
+                f" It is waiting for the user's approval: {r.waiting}" if r.waiting else "")
         return await self.finished(r)
 
     def find(self, rid: int):
@@ -158,7 +390,29 @@ class Server:
             raise ValueError(f"unknown delegate id {rid}")
         return r
 
-    async def call(self, name: str, a: dict) -> str:
+    def settings(self, a: dict) -> str:
+        hub = self.hub
+        agent = a.get("agent")
+        if agent:
+            if agent not in hub.available():
+                raise ValueError(f"{agent!r} not available; choose from {sorted(hub.available())}")
+            if "model" in a:
+                hub.set_model(agent, str(a["model"]).strip() or None)
+            if "effort" in a:
+                effort = str(a["effort"]).strip()
+                if effort and EFFORTS.get(agent) and effort not in EFFORTS[agent]:
+                    raise ValueError(f"{agent} takes effort {EFFORTS[agent]}")
+                hub.set_effort(agent, effort or None)
+            self.dirty = True
+        rows = []
+        for n in sorted(hub.available()):
+            models = [m for m, _ in self.model_lists.get(n, [])]
+            rows.append(f"{n}: model {hub.models.get(n) or '(default)'}, effort {hub.efforts.get(n) or '(default)'}"
+                        + (f"; efforts {', '.join(EFFORTS[n])}" if EFFORTS.get(n) else "")
+                        + (f"; models include {', '.join(models[:12])}" + (" …" if len(models) > 12 else "") if models else ""))
+        return "\n".join(rows) or "no agents installed"
+
+    async def call(self, name: str, a: dict, meta: dict) -> str:
         hub = self.hub
         if name == "agents":
             from deck.adapters import ACP_KNOWN, make_adapters
@@ -173,12 +427,20 @@ class Server:
             agent = a["agent"]
             if agent not in hub.available():
                 raise ValueError(f"{agent!r} not available; choose from {sorted(hub.available())}")
-            t = await hub.start_task(a["prompt"], [agent], self.cwd, isolate=False, plan=bool(a.get("plan")))
+            cwd = await self.cwd_for(meta)
+            self.cwd = cwd
+            t = await hub.start_task(a["prompt"], [agent], cwd, isolate=False, plan=bool(a.get("plan")))
             r = next(iter(t.runs.values()))
+            r.owner = self.owner_for(meta)
             self.top.append(r)
+            opened = self.open_viewer("a delegate started")
             if a.get("wait"):
                 return await self.wait_for(r)
-            return f"started {r.label} (id={r.rid}). Keep working: you'll get a message when it finishes, so there's no need to poll. `wait` blocks for the answer if you need it now."
+            woken = {"claude": "you'll get a message when it finishes, so there's no need to poll",
+                     "codex": "if you end your turn first, deck holds it open and hands you the result when it finishes",
+                     "agy": "if you end your turn first, deck holds it open and hands you the result when it finishes"}[self.host]
+            seen = " The user can watch it in deck-view." if opened.startswith("opened") or self.viewer_alive() else ""
+            return f"started {r.label} (id={r.rid}). Keep working: {woken}. `wait` blocks for the answer if you need it now.{seen}"
         if name == "wait":
             return await self.wait_for(self.find(a["id"]))
         if name == "poll":
@@ -194,6 +456,11 @@ class Server:
             return hub.reply(self.find(a["id"]), a["text"])
         if name == "stop":
             return f"stopped {hub.kill(self.find(a['id']))} run(s)"
+        if name == "settings":
+            return self.settings(a)
+        if name == "view":
+            return self.open_viewer("you asked", force=True) + (f". To open it yourself: python3 {VIEW}" if self.host != "claude" else
+                                                                 ". In Claude Code the Deck pane (/deck) shows the same.")
         raise ValueError(f"unknown tool {name}")
 
     async def handle(self, msg: dict):
@@ -201,16 +468,20 @@ class Server:
         try:
             if method == "initialize":
                 p = msg.get("params", {})
-                self.elicit = "elicitation" in p.get("capabilities", {})
+                self.client_caps = p.get("capabilities", {}) or {}
+                self.elicit = "elicitation" in self.client_caps
                 self.send({"id": mid, "result": {
                     "protocolVersion": p.get("protocolVersion", "2024-11-05"), "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "deck", "version": "0.1.0"}}})
+                    "serverInfo": {"name": "deck", "version": "0.3.0"}}})
+            elif method in ("notifications/initialized", "notifications/roots/list_changed"):
+                if "roots" in self.client_caps:
+                    asyncio.create_task(self.load_roots())
             elif method == "tools/list":
                 self.send({"id": mid, "result": {"tools": TOOLS}})
             elif method == "tools/call":
                 p = msg["params"]
                 try:
-                    text, err = await self.call(p["name"], p.get("arguments") or {}), False
+                    text, err = await self.call(p["name"], p.get("arguments") or {}, p.get("_meta") or {}), False
                 except (ValueError, KeyError) as e:
                     text, err = f"deck: {e}", True
                 self.send({"id": mid, "result": {"content": [{"type": "text", "text": text}], "isError": err}})
@@ -224,17 +495,21 @@ class Server:
 
     async def run(self):
         publisher = asyncio.create_task(self.publish())
-        await self.hub.serve()  # unix socket: deck-delegate and the shell shims call back into it
+        self.hub.open_view = lambda: self.open_viewer("asked from the pane", force=True)
+        await self.hub.serve()  # unix socket: deck-delegate, the shell shims and deck-view call back into it
         loop = asyncio.get_running_loop()
         reader = asyncio.StreamReader(limit=1 << 24)
         await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+        import signal
+        for sig in (signal.SIGTERM, signal.SIGHUP):  # a host stopping us: shut down as if stdin closed
+            loop.add_signal_handler(sig, reader.feed_eof)
         tasks = set()
         async for line in reader:
             try:
                 msg = json.loads(line)
             except ValueError:
                 continue
-            if "method" not in msg and msg.get("id") in self.waiting:  # a reply to our elicitation
+            if "method" not in msg and msg.get("id") in self.waiting:  # a reply to our request (elicitation, roots)
                 fut = self.waiting.pop(msg["id"])
                 if "error" in msg:
                     fut.set_exception(RuntimeError(str(msg["error"])))
@@ -246,10 +521,24 @@ class Server:
                 t.add_done_callback(tasks.discard)
         for r in list(self.top):
             self.hub.kill(r)
+        for a in list(self.hub.asks.values()):
+            if not a.answer.done():
+                a.answer.set_result("deny")
         publisher.cancel()
         await asyncio.gather(publisher, return_exceptions=True)
         self.hub.close()
 
 
+def main():
+    ap = argparse.ArgumentParser(description="deck's MCP server")
+    ap.add_argument("--host", choices=HOSTS, default=os.environ.get("DECK_HOST") or "claude")
+    args = ap.parse_args()
+    if os.environ.get("DECK_RUN") or os.environ.get("DECK_NESTED"):
+        inert()
+        return
+    os.environ["DECK_NESTED"] = "1"  # every agent deck starts (and its plugins' copies of deck) sees it
+    asyncio.run(Server(args.host).run())
+
+
 if __name__ == "__main__":
-    asyncio.run(Server().run())
+    main()

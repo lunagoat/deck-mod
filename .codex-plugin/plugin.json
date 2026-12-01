@@ -1,0 +1,25 @@
+{
+  "name": "deck",
+  "version": "0.3.0",
+  "description": "Delegate work from Codex to Claude Code, opencode, Antigravity (agy), Copilot and any ACP agent, and watch them in deck-view.",
+  "author": { "name": "lunagoat", "url": "https://github.com/lunagoat" },
+  "homepage": "https://github.com/lunagoat/deck-mod",
+  "repository": "https://github.com/lunagoat/deck-mod",
+  "license": "MIT",
+  "keywords": ["delegation", "agents", "claude", "agy", "copilot", "opencode", "acp"],
+  "skills": "./skills/",
+  "mcpServers": "./codex/mcp.json",
+  "hooks": "./codex/hooks.json",
+  "interface": {
+    "displayName": "deck",
+    "shortDescription": "Hand subtasks to other coding agents and watch them work",
+    "longDescription": "Codex stays the main agent; deck runs Claude Code, opencode, agy, Copilot and ACP agents as delegates in the same folder. Their permission questions come to you as Codex dialogs, and deck-view shows every delegate live in a terminal window of its own.",
+    "developerName": "lunagoat",
+    "category": "Developer Tools",
+    "capabilities": ["Interactive", "Read", "Write"],
+    "defaultPrompt": ["Get claude to review this diff", "Ask agy and copilot for a second opinion on this plan"],
+    "brandColor": "#10a37f",
+    "composerIcon": "./assets/icon.png",
+    "logo": "./assets/icon.png"
+  }
+}

@@ -6,6 +6,8 @@ import json
 import os
 import re
 import shutil
+import socket
+import struct
 import tempfile
 import time
 import tomllib
@@ -28,9 +30,16 @@ DEFAULT_CONFIG = {
     "default_agents": ["claude"],  # every task starts here; claude delegates to the others when asked
     "rules": [],                   # optional: {match = "regex", agents = ["codex"]}
     "max_delegations": 8,          # per task, across all agents
-    "only": [],              # empty: every installed agent but claude; or list the ones to offer
+    "only": [],              # empty: every installed agent but the host (the agent deck runs inside); or list the ones to offer
     "rm_guard": False,       # true: shims ask before rm & co for fenced agents; false: trust each agent's own asking
     "max_depth": 2,                # a delegate may delegate once more, no deeper
+    "viewer": "auto",        # auto: Claude Code shows its pane, Codex and agy open deck-view in a terminal window;
+                             # window: always open the window too; off: never open a window, not even for a
+                             # question (run `deck-view` yourself)
+    "terminal": [],          # how to open that window, e.g. ["ghostty", "-e"]; empty: $TERMINAL, then the usual suspects
+    "notify": True,          # a desktop notification when a question waits in deck-view
+    "approvals": "auto",     # auto: the host's own dialog where it shows one (Claude Code, Codex), else deck-view; viewer: always deck-view
+    "stop_wait": 600,        # Codex/agy: seconds the Stop hook keeps the turn open for delegates still running (0: don't wait)
 }
 DELEGATE = Path(__file__).resolve().parent.parent / "bin" / "deck-delegate"
 MODELS_FILE = STATE / "models.json"
@@ -107,6 +116,8 @@ class Run:
     said_yes: dict = field(default_factory=dict)  # (tool, input) -> when you last allowed exactly that
     queued: list[str] = field(default_factory=list)  # replies typed while it was busy; sent when it finishes
     reported: bool = False  # a delegate's result has been handed to its parent
+    dismissed: bool = False  # hidden from the pane and the viewer (finished runs only)
+    owner: str = ""         # the host conversation that started it (Codex thread / agy conversation), for its Stop hook
     checkins: int = 0       # times deck woke this run up because its delegates finished
     checkin_armed: bool = False
     rid: int = field(default_factory=lambda: next(_rids))
@@ -192,9 +203,47 @@ class Task:
         return any(r.live for r in self.runs.values())
 
 
+@dataclass
+class Ask:
+    """A permission question waiting for an answer in deck-view (hosts that show no dialog of their own)."""
+    id: int
+    run: Run
+    tool: str
+    what: str
+    detail: str
+    always: bool  # "always allow for this run" may be offered
+    asked: float = field(default_factory=time.time)
+    answer: asyncio.Future | None = None
+
+
+_ask_ids = iter(range(1, 10**9))
+ASK_TIMEOUT = 15 * 60  # an unanswered question is a deny, never an allow
+
+
+def _peer_pid(writer: asyncio.StreamWriter) -> int:
+    """The pid on the other end of a unix socket (SO_PEERCRED), or 0 if it can't be told."""
+    try:
+        sock = writer.get_extra_info("socket")
+        creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        return struct.unpack("3i", creds)[0]
+    except (OSError, AttributeError, struct.error):
+        return 0
+
+
+def _ppid(pid: int) -> int:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
 class Hub:
-    def __init__(self, cfg: dict, notify: Callable[[Run], None]):
+    def __init__(self, cfg: dict, notify: Callable[[Run], None], host: str = "claude"):
         self.cfg = cfg
+        self.host = host  # the agent deck runs inside: never offered as a delegate unless `only` says so
+        self.asks: dict[int, Ask] = {}
+        self.open_view: Callable[[], str] | None = None  # set by the MCP server: open deck-view in a window
         self.set_claude_mode(cfg.get("claude_mode", "auto"))
         self.found: dict[str, detect.Found] = detect.scan(make_adapters())  # only agents you have
         self.usage = UsageBook()  # limit windows per agent, for the progress bars
@@ -278,10 +327,16 @@ class Hub:
             "so you never have to sit and wait. Don't delegate unless it helps or the user asks.")
 
     async def _client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        peer = _peer_pid(writer)
         try:
             async for raw in reader:
                 req = json.loads(raw)
-                writer.write((json.dumps(await self._handle(req)) + "\n").encode())
+                if req.get("op") in ("answer", "dismiss", "undismiss", "stop", "view"):
+                    reply = ({"error": "delegates can't press deck-view's buttons"}
+                             if not peer or self._from_a_run(peer) else self._control(req))
+                else:
+                    reply = await self._handle(req)
+                writer.write((json.dumps(reply) + "\n").encode())
                 await writer.drain()
         except (ValueError, ConnectionError):
             pass
@@ -392,8 +447,69 @@ class Hub:
         return r
 
     def available(self) -> set[str]:
-        only = self.cfg.get("only")  # the plugin's primary is Claude Code itself, so Claude isn't a delegate by default
-        return {n for n in self.found if (n in only if only else n != "claude")}
+        only = self.cfg.get("only")  # the host is the primary agent, so it isn't a delegate by default
+        return {n for n in self.found if (n in only if only else n != self.host)}
+
+    # -- deck-view: questions it answers, and the buttons it has ---------------------------
+    async def ask_viewer(self, run: Run, tool: str, inp: dict, key: str | None, on_ask=None) -> str:
+        """Put the question in the snapshot for deck-view and wait for its answer. Fails closed on timeout."""
+        detail = str(inp.get("command") or json.dumps(inp, ensure_ascii=False))[:2000]
+        a = Ask(next(_ask_ids), run, tool, _tool_summary(tool, inp), detail, bool(key),
+                answer=asyncio.get_running_loop().create_future())
+        self.asks[a.id] = a
+        self.notify(run)
+        if on_ask:
+            on_ask(a)
+        try:
+            return await asyncio.wait_for(a.answer, ASK_TIMEOUT)
+        except asyncio.TimeoutError:
+            run.emit("tool", "nobody answered in deck-view: denied")
+            return "deny"
+        finally:
+            self.asks.pop(a.id, None)
+            self.notify(run)
+
+    def _from_a_run(self, pid: int) -> bool:
+        """True if `pid` is one of the delegates or something they started: those may not press deck-view's
+        buttons (a delegate approving its own request would defeat the point of asking)."""
+        runs = {r.proc.pid for r in self.runs.values() if r.proc and r.proc.returncode is None}
+        seen = 0
+        while pid > 1 and seen < 64:
+            if pid in runs:
+                return True
+            pid, seen = _ppid(pid), seen + 1
+        return False
+
+    def _control(self, req: dict) -> dict:
+        """deck-view's and the pane's buttons: answer a question, dismiss, stop."""
+        op = req.get("op")
+        if op == "answer":
+            a = self.asks.get(int(req.get("ask", 0)))
+            if not a or a.answer.done():
+                return {"error": "that question is no longer open"}
+            answer = req.get("answer")
+            a.answer.set_result(answer if answer in ("allow", "always", "deny") else "deny")
+            return {"ok": True}
+        if op == "dismiss":
+            target = req.get("id")
+            rows = [r for r in self.runs.values() if not r.live and (target == "finished" or r.rid == target)]
+            for r in rows:
+                r.dismissed = True
+                self.notify(r)
+            return {"ok": True, "dismissed": len(rows)}
+        if op == "undismiss":
+            for r in self.runs.values():
+                r.dismissed = False
+                self.notify(r)
+            return {"ok": True}
+        if op == "view":
+            return {"ok": True, "text": self.open_view() if self.open_view else "no viewer here"}
+        if op == "stop":
+            r = self.runs.get(int(req.get("id", 0)))
+            if not r:
+                return {"error": "unknown run"}
+            return {"ok": True, "stopped": self.kill(r)}
+        return {"error": "bad request"}
 
     async def refresh_usage(self, claude: bool = False) -> str:
         """Re-read limits. codex and agy are free to ask; claude only reports them while running, so asking

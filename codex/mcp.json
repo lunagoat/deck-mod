@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "deck": {
+      "command": "python3",
+      "args": ["./daemon/deck-mcp", "--host", "codex"],
+      "cwd": ".",
+      "default_tools_approval_mode": "approve",
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 3600,
+      "env_vars": [
+        "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+        "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY",
+        "HYPRLAND_INSTANCE_SIGNATURE", "SSH_AUTH_SOCK", "TERMINAL", "TMPDIR", "LC_ALL", "COLORTERM",
+        "CODEX_HOME", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+        "GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN", "OPENROUTER_API_KEY",
+        "DECK_NESTED", "DECK_RUN", "DECK_SOCK", "DECK_HEADLESS", "DECK_WAIT"
+      ]
+    }
+  }
+}
