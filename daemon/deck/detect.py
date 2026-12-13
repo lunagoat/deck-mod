@@ -8,7 +8,7 @@ from pathlib import Path
 
 # Where agent CLIs tend to land when the shell's PATH doesn't include them (npm -g, cargo, bun, pipx...).
 EXTRA_DIRS = [".local/bin", ".cargo/bin", ".bun/bin", ".npm-global/bin", ".volta/bin", "go/bin",
-              ".opencode/bin", ".claude/local", ".cache/.bun/bin", "bin"]
+              ".opencode/bin", ".claude/local", ".grok/bin", ".cache/.bun/bin", "bin"]
 SYSTEM_DIRS = ["/usr/local/bin", "/opt/homebrew/bin", "/home/linuxbrew/.linuxbrew/bin", "/snap/bin"]
 
 # Popular coding-agent CLIs deck can't drive yet (no ACP server mode, or none we could verify): binary -> product. Only used to tell you

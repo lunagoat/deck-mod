@@ -2,7 +2,7 @@
 
 Delegate work from one coding agent to the others, and watch them all work. One repository, three plugins: for
 **Claude Code**, **Codex** and **Antigravity's `agy`**. The agent you talk to stays the main agent (the *host*); deck
-runs Claude Code, Codex, opencode, agy, Copilot and any ACP agent (Gemini CLI, Cursor, Qwen Code, Cline, Kiro, Goose,
+runs Claude Code, Codex, opencode, agy, Copilot, Grok and any ACP agent (Gemini CLI, Cursor, Qwen Code, Cline, Kiro, Goose,
 Kilo, Auggie, Vibe, Junie; untested) as delegates in the same folder. A rewrite of
 [deck](https://github.com/lunagoat/deck) as plugins.
 
@@ -17,7 +17,7 @@ Kilo, Auggie, Vibe, Junie; untested) as delegates in the same folder. A rewrite 
 ## Install
 
 **You need:** Linux, Python 3.11+ (no pip packages), at least one other agent CLI installed and logged in,
-[bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) for opencode, agy and Copilot as delegates (see
+[bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) for opencode, agy, Copilot and Grok as delegates (see
 Safety), and for Codex and agy a terminal emulator for deck-view (ghostty, kitty, foot, wezterm, alacritty, konsole,
 gnome-terminal, xterm, or whatever `$TERMINAL` names).
 
@@ -103,7 +103,7 @@ deck never passes a skip-permissions flag. Each agent keeps its own permission r
 reaches you: as a native Claude Code or Codex dialog, or in deck-view on agy. A question nobody answers within 15
 minutes is a deny, and so is a host without any way to ask.
 
-opencode, agy and Copilot also run inside a bubblewrap fence: the filesystem is read-only except the working folder and
+opencode, agy, Copilot and Grok also run inside a bubblewrap fence: the filesystem is read-only except the working folder and
 the agent's own state directory. An agent that needs to write elsewhere will fail there. Set `rm_guard = true` in
 `~/.config/deck/config.toml` to make `rm`, `rmdir`, `sudo` and similar ask first (off by default: agents are trusted to
 ask for what they consider risky). Codex uses its own `on-request` policy and workspace sandbox.

@@ -11,6 +11,7 @@ Where the numbers come from (nothing here calls an undocumented web API):
             call), read through `gh api` so deck never touches a token. Monthly chat / premium / completions quotas.
   opencode - has no limits (free Zen models or pay-per-use), so instead of bars it shows what you've used:
             tokens today and over 7 days from `opencode stats --json`.
+  grok    - its own `grok usage --json` command: plan name, current period, used percent, and reset time.
 """
 from __future__ import annotations
 
@@ -126,6 +127,19 @@ def codex_windows(limits: dict) -> tuple[list[Window], str]:
     if credits.get("hasCredits") and not credits.get("unlimited") and credits.get("balance"):
         parts.append(f"{float(credits['balance']):,.0f} credits")
     return out, " · ".join(parts)
+
+
+def grok_windows(data: dict) -> tuple[list[Window], str]:
+    """From `grok usage --json`: plan usage window and plan name."""
+    if data.get("status") != "ok" or data.get("usedPercent") is None:
+        return [], ""
+    period = {"weekly": "7d", "daily": "1d", "monthly": "30d"}.get(data.get("period"), data.get("period") or "?")
+    try:
+        reset = datetime.fromisoformat(data["resetsAt"].replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError, AttributeError):
+        reset = None
+    used = max(0.0, min(1.0, float(data["usedPercent"]) / 100.0))
+    return [Window(period, used, reset)], str(data.get("plan") or "")
 
 
 class UsageBook:

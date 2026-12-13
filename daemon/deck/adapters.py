@@ -268,6 +268,17 @@ class Copilot(AcpAgent):
         return ["--model", model] if model else []  # its ACP session doesn't offer a model option
 
 
+class Grok(AcpAgent):
+    """Driven over ACP (`grok agent --no-leader stdio`), so Grok's own permission asks reach deck and
+    sessions resume through `session/load`. `--no-leader` avoids sharing a leader process across
+    sandboxed runs."""
+
+    def __init__(self):
+        super().__init__("grok", "grok", ["agent", "--no-leader", "stdio"], "#e5e5e5",
+                         "its own asks reach you; also fenced; rm etc. ask",
+                         blurb="fast coding, second opinion, codebase search")
+
+
 # Coding agents that can run as ACP servers (from their docs, via deck's own research; all UNTESTED here
 # except opencode and copilot, which are built in). Offered only when installed, fenced in by default.
 # binary may list alternatives with "|".
@@ -312,7 +323,7 @@ class Custom(Adapter):
 
 
 CUSTOM_SPECS: dict[str, dict] = {}  # filled from config.toml [agents.*] by core.load_config
-BUILTIN = ["claude", "codex", "opencode", "agy", "copilot"]
+BUILTIN = ["claude", "codex", "opencode", "agy", "copilot", "grok"]
 
 
 def register_custom(specs: dict[str, dict]) -> list[str]:
@@ -357,6 +368,7 @@ def _builtin() -> dict[str, Adapter]:
         "agy": Agy("agy", "agy", "#4285f4", "frontend, browser tasks, UI",
                    "fenced in; rm etc. ask", sandboxed=True),
         "copilot": Copilot(),
+        "grok": Grok(),
     }
 
 
@@ -366,5 +378,6 @@ EFFORTS = {
     "codex": ["low", "medium", "high", "xhigh", "max", "ultra"],
     "agy": ["low", "medium", "high", "xhigh", "max"],
     "opencode": ["low", "medium", "high", "max", "minimal"],  # variants vary by model; needs a model set
+    "grok": ["minimal", "low", "medium", "high", "xhigh"],
 }
 ORDER = list(BUILTIN)  # grows with the config's [agents.*]; see register_custom

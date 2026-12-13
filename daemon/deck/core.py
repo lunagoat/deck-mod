@@ -19,7 +19,7 @@ from . import detect, sandbox
 from .adapters import ORDER, Adapter, Claude, _tool_summary, make_adapters, register_custom
 from .paths import CONFIG, STATE, WORKTREES
 from .safety import danger
-from .usage import UsageBook, agy_windows, claude_windows, codex_windows, copilot_windows, opencode_note
+from .usage import UsageBook, agy_windows, claude_windows, codex_windows, copilot_windows, grok_windows, opencode_note
 
 
 DEFAULT_CONFIG = {
@@ -551,6 +551,16 @@ class Hub:
                 self.usage.set("opencode", [], opencode_note(*(json.loads(out) for rc, out in reads)))
             except ValueError:
                 notes.append("opencode stats unavailable")
+        if "grok" in self.found:
+            rc, out = await sh(self.exe("grok"), "usage", "--json")
+            try:
+                windows, plan = grok_windows(json.loads(out))
+            except ValueError:
+                windows, plan = [], ""
+            if windows:
+                self.usage.set("grok", windows, plan)
+            else:
+                notes.append("grok limits unavailable")
         if claude and "claude" in self.found:
             rc, out = await sh(self.exe("claude"), "-p", "ok", "--model", "haiku", "--output-format", "stream-json",
                                "--verbose", "--permission-mode", "plan")

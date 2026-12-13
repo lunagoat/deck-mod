@@ -1,4 +1,4 @@
-"""Fence in agents that can't ask for permission themselves (agy, opencode, copilot).
+"""Fence in agents that can't ask for permission themselves (agy, opencode, copilot, grok).
 
 Their headless modes run every tool call without asking, so deck puts two things around them:
 
@@ -41,6 +41,7 @@ STATE = {
     "agy": [".gemini"],
     "opencode": [".local/share/opencode", ".local/state/opencode", ".config/opencode", ".cache/opencode"],
     "copilot": [".copilot", ".config/github-copilot", ".cache/copilot", ".local/state/copilot"],
+    "grok": [".grok"],
     # from each CLI's docs, not from running it: see the README's note on untested agents
     "gemini": [".gemini"],
     "cursor": [".cursor", ".config/cursor"],

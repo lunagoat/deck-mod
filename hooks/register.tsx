@@ -353,7 +353,7 @@ export const register: Register = on => {
         <Box flexDirection="column">
           {header}
           <Text dimColor>
-            {all.length ? 'Every delegate is dismissed.' : 'No delegates yet. Ask Claude to delegate to codex, opencode, agy or copilot.'}
+            {all.length ? 'Every delegate is dismissed.' : 'No delegates yet. Ask Claude to delegate to codex, opencode, agy, copilot or grok.'}
           </Text>
         </Box>
       )

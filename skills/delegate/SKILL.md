@@ -1,6 +1,6 @@
 ---
 name: delegate
-description: Hand a self-contained subtask (review, second opinion, parallel edit) to another coding agent through deck's MCP tools. Use when the user names claude, codex, opencode, agy, copilot or another coding agent, or asks for a second opinion.
+description: Hand a self-contained subtask (review, second opinion, parallel edit) to another coding agent through deck's MCP tools. Use when the user names claude, codex, opencode, agy, copilot, grok or another coding agent, or asks for a second opinion.
 ---
 
 deck's tools come from its MCP server, `deck`: `agents`, `delegate`, `wait`, `poll`, `reply`, `stop`, `view` and `settings`

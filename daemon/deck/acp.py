@@ -222,9 +222,10 @@ async def drive(hub, run, prompt: str, session: str | None, *, argv: list[str], 
 
         result = await rpc.call("session/prompt", {"sessionId": sid, "prompt": [
             {"type": "text", "text": prompt}, *[im.acp() for im in images]]})
-        usage = result.get("usage") or {}
-        if usage.get("totalTokens"):
-            apply(Ev("info", "", {"tokens": usage["totalTokens"]}))
+        meta = result.get("_meta") or {}
+        usage = result.get("usage") or meta.get("usage") or {}
+        if usage.get("totalTokens") or meta.get("totalTokens"):
+            apply(Ev("info", "", {"tokens": usage.get("totalTokens") or meta.get("totalTokens")}))
         state["stop"] = result.get("stopReason")
         if state["stop"] == "end_turn":
             rc = 0
